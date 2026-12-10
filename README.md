@@ -546,26 +546,64 @@ The `passangers` spelling is retained for compatibility with the original applic
 
 The traditional PHP entry point is `controller.php`.
 
-1. Install PHP with the PDO MySQL extension and a local MySQL 5.7 server.
-2. Run [`airline2026.sql`](airline2026.sql) using the installation command above.
-3. From the project root, start the PHP development server:
+1. Install PHP 8.4, Composer, the PDO MySQL, PDO PostgreSQL and cURL extensions, and a local MySQL 5.7 server.
+2. For a **new disposable database only**, initialise MySQL with [`airline2026.sql`](airline2026.sql) as described above. Do not run it on an existing database you want to keep.
+3. Set `AIRLINE_DB_PASSWORD` to the local MySQL password in the ignored `.env` file or in your environment. See `.env.example` for the other settings. Run `composer install`.
+4. From the project root, start the PHP development server:
 
    ```powershell
    & "C:\php-8.4.26\php.exe" -S localhost:8000
    ```
 
-4. Open [http://localhost:8000/controller.php](http://localhost:8000/controller.php).
-5. Test guest flight search, registration/login, Cart handling, seat selection and administrator route/manifest pages.
+5. Open [http://localhost:8000/controller.php](http://localhost:8000/controller.php).
+6. Test guest flight search, registration/login, Cart handling, seat selection and administrator route/manifest pages.
 
 Use the fictional accounts in the SQL data for testing. The suspended sample user is `eoinnolan`; the current PHP authentication method does not enforce the `suspend` flag, so suspension is stored data rather than a complete application feature.
 
-The local PHP configuration in `library.php` uses host `127.0.0.1`, port `3307`, database `airline2026`, user `root`, and the configured local password. Check the local configuration on your own machine. Development credentials must not be used in production.
+The local defaults are host `127.0.0.1`, port `3307`, database `airline2026` and user `root`. Override them with `AIRLINE_DB_HOST`, `AIRLINE_DB_PORT`, `AIRLINE_DB_NAME` and `AIRLINE_DB_USER`; set `AIRLINE_DB_PASSWORD` separately. Development credentials must not be used in production.
+
+### Local environment configuration
+
+The application loads the ignored `.env` file when it starts. Add the MySQL password to your existing `.env` without removing your Stripe settings:
+
+```dotenv
+AIRLINE_DB_PASSWORD=your-local-mysql-password
+```
+
+Replace the placeholder with your own password. If creating a new file, use `.env.example` as a reference; do not overwrite an existing `.env` or commit or share its contents. `DATABASE_URL`, when set, takes precedence over these MySQL settings, so leave it unset for normal local MySQL development.
+
+The PHP CLI used to start the application and run Composer must have `pdo_mysql`, `pdo_pgsql` and `curl` enabled. Run `php --ini` to locate its configuration and `php -m` to check enabled extensions. If the homepage reports **Database connection or configuration failed**, check that MySQL is running, the local host and port are correct, and `AIRLINE_DB_PASSWORD` is set in `.env` or the server process environment. Do not reset the database to troubleshoot a connection.
+
+## Heroku and Neon deployment
+
+This student project is not production-ready. Use a Neon **test branch** and Stripe **test mode**; do not use real customer data or live payments.
+
+The PostgreSQL schema and application workflows have been tested against an isolated local PostgreSQL database. Heroku deployment, Neon connectivity and a complete Stripe test payment have not yet been verified.
+
+- MySQL remains the local database. [`airline2026.sql`](airline2026.sql) drops and recreates the local database; never use it on Neon or on data you need to keep.
+- [`airline2026-postgres.sql`](airline2026-postgres.sql) initialises a **new, empty** PostgreSQL database with the independent demonstration data. It is not a migration of existing local bookings. Back up and migrate real data separately with a reviewed procedure.
+- `DATABASE_URL` selects PostgreSQL and takes precedence over local settings. The connection requires SSL (`sslmode=require`); this encrypts the connection but does not verify the server certificate. On Heroku, a missing `DATABASE_URL` fails rather than falling back to MySQL.
+- Set a PostgreSQL URL only in Heroku configuration or another private environment, never in the repository. URL-encode special characters in the username and password. `.env.example` contains placeholders only; keep `.env` private.
+
+To prepare a deployment:
+
+1. Create a Heroku app using the official PHP buildpack and create an empty Neon PostgreSQL database separately. Use a separate Neon branch or database for automated tests.
+2. Run `psql` against the **empty test database** with `ON_ERROR_STOP` enabled and the PostgreSQL script, for example `psql "$env:DATABASE_URL" -v ON_ERROR_STOP=1 -f .\airline2026-postgres.sql`. Check the target carefully first. The script must not be run against existing data.
+3. Configure Heroku `DATABASE_URL` with the Neon connection URL, `APP_BASE_URL` with the full HTTPS Heroku URL, and `STRIPE_SECRET_KEY` with a Stripe test secret. Set these using the Heroku dashboard or CLI without placing credentials in source control or sharing them in logs. `APP_BASE_URL` is required on Heroku and must not contain credentials, a query string or a fragment.
+4. Deploy the application. The `Procfile` uses Heroku's Apache PHP runtime and `index.php` forwards the root URL to `controller.php`. Composer declares PHP 8.4 and the required PDO drivers and cURL extension.
+5. Check the Heroku logs for configuration errors and verify a flight search, seat selection, login, booking-state restoration, administrator views and Stripe test checkout against the dedicated test database. Confirm the connection uses SSL and that paid bookings, duplicate confirmation and failed transaction rollback behave correctly. Never run mutating tests against a live database.
+
+PHP sessions use local filesystem storage: a dyno restart loses sessions and multiple dynos do not share them. Use a single dyno for this exercise; durable/shared session storage and a security review are needed before any real deployment. Stripe webhooks are not implemented.
+
+For local Playwright testing use `npm test` with the existing MySQL configuration; do not reset the working database. PostgreSQL verification must target a dedicated test database. The opt-in `php tests\database\postgres-compatibility.php` check requires `DATABASE_URL`, `AIRLINE_TEST_ALLOW_WRITES=1` and a database named `airline2026_test`; it creates and removes temporary test records. Do not point it at data you need to keep. If a database connection fails, check the selected URL, SSL, PHP extensions and environment variables, then inspect server logs; errors shown to visitors do not include connection credentials.
 
 ## Project structure
 
 - `controller.php` — central GET/POST command router and request handlers.
 - `library.php` — view classes, Cart behaviour, seat processing and `DBManager`.
 - `airline2026.sql` — standalone MySQL 5.7 database schema and test data.
+- `airline2026-postgres.sql` — independent PostgreSQL schema and demonstration data for an empty database.
+- `Procfile`, `index.php` — Heroku web process and root entry point.
 - `mystyles.css` — public and guest-facing styles.
 - `insidestyles.css` — authenticated customer and administration styles.
 - `assets/Images/` — application imagery and screenshots.

@@ -164,6 +164,10 @@
 
         public function __construct() {
             $this->secretKey = getenv('STRIPE_SECRET_KEY');
+            if ((getenv('DYNO') !== false || strtolower((string)getenv('APP_ENV')) === 'production')
+                && $this->secretKey && strpos($this->secretKey, 'sk_test_') !== 0) {
+                throw new RuntimeException('Only Stripe test keys are supported.');
+            }
         }
 
         public function createCheckoutSession(Cart $cart, $successUrl, $cancelUrl) {
@@ -1804,7 +1808,7 @@
                 $db->getConnection()->beginTransaction();
 
                 if ($username && $username !== 'Guest') {
-                    $userStmt = $db->getConnection()->prepare('SELECT id FROM user WHERE username = :username');
+                    $userStmt = $db->getConnection()->prepare('SELECT id FROM ' . $db->identifier('user') . ' WHERE username = :username');
                     $userStmt->execute(array(':username' => $username));
                     $userId = $userStmt->fetchColumn();
                     if ($userId === false) {
@@ -1815,7 +1819,7 @@
                 $bookingStmt = $db->getConnection()->prepare(
                     'INSERT INTO booking
                         (booking_reference, user_id, booking_status, payment_session_id)
-                     VALUES (:reference, :user_id, :status, :payment_session_id)'
+                     VALUES (:reference, :user_id, :status, :payment_session_id)' . $db->returning('booking_id')
                 );
                 $bookingStmt->execute(array(
                     ':reference' => $reference,
@@ -1823,7 +1827,7 @@
                     ':status' => 'paid',
                     ':payment_session_id' => $paymentSessionId
                 ));
-                $bookingId = $db->getConnection()->lastInsertId();
+                $bookingId = $db->insertedId($bookingStmt);
 
                 $sequence = 1;
                 foreach ($this->cartElements as $flightId => $flight) {
@@ -1840,30 +1844,30 @@
                     $linkStmt = $db->getConnection()->prepare(
                         'INSERT INTO booking_flights
                             (booking_id, flight_id, sequence_no)
-                         VALUES (:booking_id, :flight_id, :sequence_no)'
+                         VALUES (:booking_id, :flight_id, :sequence_no)' . $db->returning('booking_flight_id')
                     );
                     $linkStmt->execute(array(
                         ':booking_id' => $bookingId,
                         ':flight_id' => (int)$flightId,
                         ':sequence_no' => $sequence
                     ));
-                    $bookingFlightId = $db->getConnection()->lastInsertId();
+                    $bookingFlightId = $db->insertedId($linkStmt);
 
                     $seatStmt = $db->getConnection()->prepare(
                         'SELECT s.seat_no
                          FROM aircraft_seats s
                          JOIN flights f ON f.aircraft_id = s.aircraft_id
                          LEFT JOIN passangers p
-                           ON p.flight_id = f.flight_id AND p.seatNo = s.seat_no
+                           ON p.flight_id = f.flight_id AND p.' . $db->identifier('seatNo') . ' = s.seat_no
                          WHERE f.flight_id = :flight_id
                            AND s.seat_no = :seat_no
                            AND p.id IS NULL
-                         FOR UPDATE'
+                         ' . ($db->isPostgres() ? 'FOR UPDATE OF s, f' : 'FOR UPDATE')
                     );
                     $insertPassenger = $db->getConnection()->prepare(
                         'INSERT INTO passangers
-                            (name, passport, route, date, registered, registeredName,
-                             creditCardno, email, seatNo, flight_id, booking_flight_id)
+                            (name, passport, route, date, registered, ' . $db->identifier('registeredName') . ',
+                             ' . $db->identifier('creditCardno') . ', email, ' . $db->identifier('seatNo') . ', flight_id, booking_flight_id)
                          VALUES
                             (:name, :passport, :route, :date, :registered, :registered_name,
                              :credit_card, :email, :seat_no, :flight_id, :booking_flight_id)'
@@ -1902,7 +1906,8 @@
                 if ($db->getConnection()->inTransaction()) {
                     $db->getConnection()->rollBack();
                 }
-                return array('success' => false, 'error' => $e->getMessage());
+                error_log('Booking persistence failed (' . get_class($e) . ', code ' . $e->getCode() . ').');
+                return array('success' => false, 'error' => 'Unable to save the booking.');
             }
         }
     }
@@ -2571,22 +2576,50 @@
     class DBManager {
 
         private $db;
+        private $driver;
 
         public function __construct() {
-            $host = getenv('AIRLINE_DB_HOST') ?: '127.0.0.1';
-            $port = getenv('AIRLINE_DB_PORT') ?: '3307';
-            $database = getenv('AIRLINE_DB_NAME') ?: 'airline2026';
-            $address = 'mysql:host=' . $host
-                . ';port=' . $port
-                . ';dbname=' . $database;
-            $username = getenv('AIRLINE_DB_USER') ?: 'root';
-            $password = getenv('AIRLINE_DB_PASSWORD') ?: 'Spring57Local!';
-
             try {
+                $url = getenv('DATABASE_URL');
+                if ($url !== false && $url !== '') {
+                    $parts = parse_url($url);
+                    if ($parts === false || !isset($parts['scheme'], $parts['host'], $parts['path'], $parts['user'], $parts['pass'])
+                        || !in_array($parts['scheme'], array('postgres', 'postgresql'), true)) {
+                        throw new RuntimeException('Invalid PostgreSQL database configuration.');
+                    }
+                    $host = $parts['host'];
+                    $database = rawurldecode(ltrim($parts['path'], '/'));
+                    $port = $parts['port'] ?? 5432;
+                    if ($database === '' || strpbrk($host . $database, ";\r\n") !== false) {
+                        throw new RuntimeException('Invalid PostgreSQL database configuration.');
+                    }
+                    $this->driver = 'pgsql';
+                    $address = 'pgsql:host=' . $host . ';port=' . $port . ';dbname=' . $database . ';sslmode=require';
+                    $username = rawurldecode($parts['user']);
+                    $password = rawurldecode($parts['pass']);
+                } else {
+                    if (getenv('DYNO') !== false || strtolower((string)getenv('APP_ENV')) === 'production') {
+                        throw new RuntimeException('Production requires DATABASE_URL.');
+                    }
+                    $this->driver = getenv('AIRLINE_DB_DRIVER') ?: 'mysql';
+                    if ($this->driver !== 'mysql') {
+                        throw new RuntimeException('Unsupported local database driver.');
+                    }
+                    $host = getenv('AIRLINE_DB_HOST') ?: '127.0.0.1';
+                    $port = getenv('AIRLINE_DB_PORT') ?: '3307';
+                    $database = getenv('AIRLINE_DB_NAME') ?: 'airline2026';
+                    $address = 'mysql:host=' . $host . ';port=' . $port . ';dbname=' . $database;
+                    $username = getenv('AIRLINE_DB_USER') ?: 'root';
+                    $password = getenv('AIRLINE_DB_PASSWORD');
+                    if ($password === false) {
+                        throw new RuntimeException('AIRLINE_DB_PASSWORD must be configured.');
+                    }
+                }
                 $this->db = new PDO($address, $username, $password, array(
                     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION
                 ));
-                $this->db->exec(
+                if (!$this->isPostgres()) {
+                    $this->db->exec(
                     'CREATE TABLE IF NOT EXISTS customer_booking_state (
                         user_id INT NOT NULL PRIMARY KEY,
                         state_json LONGTEXT NOT NULL,
@@ -2596,12 +2629,29 @@
                             FOREIGN KEY (user_id) REFERENCES user(id)
                             ON DELETE CASCADE
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
-                );
-            } catch (PDOException $e) {
-                $error_message = $e->getMessage();
-                echo $error_message;
-                exit();
+                    );
+                }
+            } catch (Throwable $e) {
+                error_log('Database connection or configuration failed.');
+                throw new RuntimeException('Database connection or configuration failed.');
             }
+        }
+
+        public function isPostgres() {
+            return $this->driver === 'pgsql';
+        }
+
+        public function identifier($name) {
+            $quote = $this->isPostgres() ? '"' : '`';
+            return $quote . str_replace($quote, $quote . $quote, $name) . $quote;
+        }
+
+        public function returning($column) {
+            return $this->isPostgres() ? ' RETURNING ' . $this->identifier($column) : '';
+        }
+
+        public function insertedId($statement) {
+            return $this->isPostgres() ? $statement->fetchColumn() : $this->db->lastInsertId();
         }
 
         public function getConnection() {
@@ -2612,7 +2662,7 @@
             $stmt = $this->db->prepare(
                 'SELECT s.state_json
                  FROM customer_booking_state s
-                 JOIN user u ON u.id = s.user_id
+                 JOIN ' . $this->identifier('user') . ' u ON u.id = s.user_id
                  WHERE u.username = :username'
             );
             $stmt->execute(array(':username' => $username));
@@ -2637,12 +2687,12 @@
                 return $this->deleteCustomerBookingState($username);
             }
 
+            $upsert = $this->isPostgres()
+                ? 'ON CONFLICT (user_id) DO UPDATE SET state_json = EXCLUDED.state_json, updated_at = CURRENT_TIMESTAMP'
+                : 'ON DUPLICATE KEY UPDATE state_json = VALUES(state_json), updated_at = CURRENT_TIMESTAMP';
             $stmt = $this->db->prepare(
                 'INSERT INTO customer_booking_state (user_id, state_json)
-                 VALUES (:user_id, :state_json)
-                 ON DUPLICATE KEY UPDATE
-                    state_json = VALUES(state_json),
-                    updated_at = CURRENT_TIMESTAMP'
+                 VALUES (:user_id, :state_json) ' . $upsert
             );
             return $stmt->execute(array(
                 ':user_id' => $userId,
@@ -2652,16 +2702,15 @@
 
         public function deleteCustomerBookingState($username) {
             $stmt = $this->db->prepare(
-                'DELETE s FROM customer_booking_state s
-                 JOIN user u ON u.id = s.user_id
-                 WHERE u.username = :username'
+                'DELETE FROM customer_booking_state
+                 WHERE user_id = (SELECT id FROM ' . $this->identifier('user') . ' WHERE username = :username)'
             );
             return $stmt->execute(array(':username' => $username));
         }
 
         private function getCustomerId($username) {
             $stmt = $this->db->prepare(
-                'SELECT id FROM user WHERE username = :username'
+                'SELECT id FROM ' . $this->identifier('user') . ' WHERE username = :username'
             );
             $stmt->execute(array(':username' => $username));
             $id = $stmt->fetchColumn();
@@ -2763,7 +2812,7 @@
 
                 LEFT JOIN passangers p
                     ON p.flight_id = f.flight_id
-                    AND p.seatNo = s.seat_no
+                    AND p." . $this->identifier('seatNo') . " = s.seat_no
 
                 WHERE f.flight_id = :flight_id
 
@@ -2780,7 +2829,7 @@
         }
 
         public function authenticateUser($username, $password) {
-            $query = "select * from user";
+            $query = "select * from " . $this->identifier('user');
             $resultSet = $this->db->query($query);
             while ($row = $resultSet->fetch()) {
                 if (($row['username'] == $username) && ($row['password'] == $password)) {
@@ -2802,24 +2851,17 @@
             $PassportNo = $_POST['PassportNo'];
             $suspend = 0;
 
-            $user = array();
             $data = array();
-
-            $query = "INSERT INTO user (username,password,email,CreditCardNo,passport,suspend)
-                                VALUE ('$username','$password','$email','$CreditCardNo',{$PassportNo},{$suspend})";
-            $result = $this->db->exec($query);
-
-            $query1 = "select * from user";
-            $resultSet = $this->db->query($query1);
-
-            $id = 0;
-            for ($i = 0; $i < $resultSet->rowCount(); $i++) {
-                $user = $resultSet->fetch();
-                if ($username == $user['username']) {
-                    $id = $user['id'];
-                    $data['id'] = $id;
-                }
-            }
+            $stmt = $this->db->prepare(
+                'INSERT INTO ' . $this->identifier('user') .
+                ' (username, password, email, ' . $this->identifier('CreditCardNo') . ', passport, suspend)
+                 VALUES (:username, :password, :email, :card, :passport, :suspend)' . $this->returning('id')
+            );
+            $stmt->execute(array(
+                ':username' => $username, ':password' => $password, ':email' => $email,
+                ':card' => $CreditCardNo, ':passport' => $PassportNo, ':suspend' => $suspend
+            ));
+            $id = $this->insertedId($stmt);
             setCookie('username', $_POST['username'], time() + 3600, '/');
             $hasCookie = 1;
             $_SESSION['username'] = $_POST['username'];
@@ -2854,13 +2896,13 @@
 
         public function insertSampleRoutes() {
             $query = "INSERT INTO routes 
-                                    (source, dest, start, end, price) 
-                                    VALUE ('Cork','London', '2014-01-01','2014-01-31',100)";
+                                    (source, dest, start, " . $this->identifier('end') . ", price)
+                                    VALUES ('Cork','London', '2014-01-01','2014-01-31',100)";
             $count = $this->db->exec($query);
 
             $query = "INSERT INTO routes 
-                                    (source, dest, start, end, price) 
-                                    VALUE ('Cork','Berlin', '2014-02-01','2014-02-28',100)";
+                                    (source, dest, start, " . $this->identifier('end') . ", price)
+                                    VALUES ('Cork','Berlin', '2014-02-01','2014-02-28',100)";
             $count = $this->db->exec($query);
         }
 
@@ -2931,7 +2973,7 @@
                 $route = $resultSet->fetch();
                 if (isset($_POST['r' . $i]) && $_POST['r' . $i] == "Y") {
                     $dummy1 = $route['id'];
-                    $query1 = "delete routes from routes where id = $dummy1";
+                    $query1 = "delete from routes where id = $dummy1";
                     $resultSet1 = $this->db->query($query1);
                 }
             }
@@ -2942,8 +2984,8 @@
             $date2 = $toDate->format('Y-m-d');
 
             $query = "INSERT INTO routes 
-                                (source, dest, start, end, price) 
-                                    VALUE ('$source','$destination','$date1','$date2',$price)";
+                                (source, dest, start, " . $this->identifier('end') . ", price)
+                                    VALUES ('$source','$destination','$date1','$date2',$price)";
             $count = $this->db->exec($query);
         }
 
@@ -2954,7 +2996,7 @@
         }
 
         public function displaySavedCustomerDetails() {
-            $query = "select * from user";
+            $query = "select * from " . $this->identifier('user');
             $resultSet = $this->db->query($query);
 
             for ($i = 0; $i < $resultSet->rowCount(); $i++) {
@@ -3004,19 +3046,16 @@
                 $hasCookie = 0;
             }
 
-            echo "<br> username:" . $username;
-            echo "<br> pp: " . $PassportNo;
-            echo "<br> route:" . $route;
-            echo "<br> date:" . $date;
-            echo "<BR> hascookie" . $hasCookie;
-            echo "<br> Registered Name: " . $registerName;
-            echo "<br> Credit Card " . $CreditCardNo;
-            echo "<br> email :" . $email;
-            echo "<br> Seat Number: b" . $seatNo;
-
-            $query = "INSERT INTO passangers (name, passport,route,date,registered,registeredName,creditCardno,email,seatNo)
-                                VALUE ('$username','$PassportNo',{$route},'$date',{$hasCookie},'$registerName','$CreditCardNo','$email',{$seatNo} )";
-            $this->db->exec($query);
+            $query = 'INSERT INTO passangers (name, passport, route, date, registered, '
+                . $this->identifier('registeredName') . ', ' . $this->identifier('creditCardno') . ', email, '
+                . $this->identifier('seatNo') . ')
+                VALUES (:name, :passport, :route, :date, :registered, :registered_name, :card, :email, :seat)';
+            $stmt = $this->db->prepare($query);
+            $stmt->execute(array(
+                ':name' => $username, ':passport' => $PassportNo, ':route' => $route,
+                ':date' => $date, ':registered' => $hasCookie, ':registered_name' => $registerName,
+                ':card' => $CreditCardNo, ':email' => $email, ':seat' => $seatNo
+            ));
             echo "<br><a href=\"controller.php\">Back to search</a>";
         }
 
@@ -3090,7 +3129,7 @@
             $price = $prices1['price'];
             $flight = $prices1['source'] . "  -  " . $prices1['dest'];
 
-            $query1 = "select * from passangers where date='$date' and route={$route} order by '$date'";
+            $query1 = "select * from passangers where date='$date' and route={$route} order by date";
             $resultSet = $this->db->query($query1);
             $nmrCustomers = $resultSet->rowCount();
             echo "<br> Revenue for flight " . $price * $nmrCustomers;

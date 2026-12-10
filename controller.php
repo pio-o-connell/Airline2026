@@ -6,6 +6,11 @@ $dotenv = Dotenv\Dotenv::createUnsafeImmutable(__DIR__);
 // $dotenv->load();
 $dotenv->safeLoad();
 
+if (getenv('DYNO') !== false || strtolower((string)getenv('APP_ENV')) === 'production') {
+    ini_set('display_errors', '0');
+    ini_set('log_errors', '1');
+}
+
 include("library.php");
 session_start();
 
@@ -758,7 +763,18 @@ function handleStripeCheckout(){
 
     try {
         $gateway = new StripeGateway();
-        $baseUrl = 'http://' . ($_SERVER['HTTP_HOST'] ?? 'localhost:8000');
+        $production = getenv('DYNO') !== false || strtolower((string)getenv('APP_ENV')) === 'production';
+        $baseUrl = getenv('APP_BASE_URL');
+        if (!$baseUrl && !$production) {
+            $baseUrl = 'http://' . ($_SERVER['HTTP_HOST'] ?? 'localhost:8000');
+        }
+        $parts = $baseUrl ? parse_url($baseUrl) : false;
+        if ($parts === false || !isset($parts['scheme'], $parts['host'])
+            || !in_array($parts['scheme'], $production ? array('https') : array('http', 'https'), true)
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])) {
+            throw new RuntimeException('Invalid APP_BASE_URL configuration.');
+        }
+        $baseUrl = rtrim($baseUrl, '/');
         $successUrl = $baseUrl . '/controller.php?cmd=stripeSuccess';
         $cancelUrl = $baseUrl . '/controller.php?cmd=stripeCancel';
         $session = $gateway->createCheckoutSession($cart, $successUrl, $cancelUrl);

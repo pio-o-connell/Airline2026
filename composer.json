@@ -1,5 +1,10 @@
 {
     "require": {
+        "php": "^8.4",
+        "ext-curl": "*",
+        "ext-pdo": "*",
+        "ext-pdo_mysql": "*",
+        "ext-pdo_pgsql": "*",
         "vlucas/phpdotenv": "*"
     }
 }
