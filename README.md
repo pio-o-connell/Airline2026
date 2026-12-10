@@ -1,5 +1,12 @@
 # Airline2026
 
+## Overview
+---
+
+Airline 2026 is a simple PHP/MySQL blogging application originally developed in **2014 as part of a Higher Diploma in Cloud Computing**. This updated project uses the original application as a reference to restore its functionality and provide a clearer, more modern graphical interface while retaining its legacy PHP/MVC-style structure.
+
+<img src="assets/Images/homescreen.jpg" alt="Blogger personal blog" width="80%">
+
 Airline2026 is a student project that restores and extends an original 2014 airline booking application. It keeps a traditional server-rendered, database-driven PHP MVC structure while exploring the customer booking flow, Cart handling, aircraft-specific seat selection, and administrator route and manifest management features.
 
 This repository was developed as a learning project for the **Higher Diploma in Cloud and Mobile with Data Science**. It is a local restoration and development exercise rather than a production-ready system. The interface and naming retain many conventions from the original 2014 application, and the project is intended to demonstrate PHP, SQL, and web application concepts in a classroom or portfolio context.
